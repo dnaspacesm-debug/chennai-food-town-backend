@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+pymongo
+openpyxl
+python-multipart
+pydantic
+pydantic-settings
+python-dotenv
+python-dateutil
+reportlab
+Pillow
+certifi
