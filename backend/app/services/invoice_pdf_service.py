@@ -308,16 +308,19 @@ def generate_gst_tax_invoice_pdf(
     y -= cust_h + 6
 
     # --- Line Items Table ---
-    taxable = round(float(bill.get("gst_licensing_fee", 0.0) or 0.0), 2)
+    raw_gst_fee = bill.get("gst_licensing_fee")
+    if raw_gst_fee is None:
+        raw_gst_fee = bill.get("gst_fee", 0.0)
+    taxable = round(float(raw_gst_fee or 0.0), 2)
     cgst = round(taxable * 0.09, 2)
     sgst = round(taxable * 0.09, 2)
-    total_after_tax = round(taxable + cgst + sgst, 2)
+    total_tax = round(cgst + sgst, 2)
+    total_after_tax = round(taxable + total_tax, 2)
 
     col_widths = [
         content_w * 0.06,   # Sr No
-        content_w * 0.30,   # Name
+        content_w * 0.37,   # Name
         content_w * 0.10,   # HSN
-        content_w * 0.07,   # Qty
         content_w * 0.11,   # Rate
         content_w * 0.11,   # Taxable
         content_w * 0.07,   # CGST
@@ -342,7 +345,6 @@ def generate_gst_tax_invoice_pdf(
         "Sr.",
         "Name of Product / Service",
         "HSN / SAC",
-        "Qty",
         "Rate",
         "Taxable",
         "CGST 9%",
@@ -364,20 +366,19 @@ def generate_gst_tax_invoice_pdf(
 
     c.setFont("Helvetica", 8)
     c.drawCentredString((col_x[2] + col_x[3]) / 2, ry, "997212")
-    c.drawCentredString((col_x[3] + col_x[4]) / 2, ry, "1.00")
+    c.drawRightString(col_x[4] - 4, ry, _fmt_money(taxable))
     c.drawRightString(col_x[5] - 4, ry, _fmt_money(taxable))
-    c.drawRightString(col_x[6] - 4, ry, _fmt_money(taxable))
-    c.drawRightString(col_x[7] - 4, ry, _fmt_money(cgst))
-    c.drawRightString(col_x[8] - 4, ry, _fmt_money(sgst))
-    c.drawRightString(col_x[9] - 4, ry, _fmt_money(total_after_tax))
+    c.drawRightString(col_x[6] - 4, ry, _fmt_money(cgst))
+    c.drawRightString(col_x[7] - 4, ry, _fmt_money(sgst))
+    c.drawRightString(col_x[8] - 4, ry, _fmt_money(total_after_tax))
 
     ty = y - head_h - row_h - 13
     c.setFont("Helvetica-Bold", 8.5)
     c.drawCentredString((col_x[1] + col_x[2]) / 2, ty, "Total")
-    c.drawRightString(col_x[6] - 4, ty, _fmt_money(taxable))
-    c.drawRightString(col_x[7] - 4, ty, _fmt_money(cgst))
-    c.drawRightString(col_x[8] - 4, ty, _fmt_money(sgst))
-    c.drawRightString(col_x[9] - 4, ty, _fmt_money(total_after_tax))
+    c.drawRightString(col_x[5] - 4, ty, _fmt_money(taxable))
+    c.drawRightString(col_x[6] - 4, ty, _fmt_money(cgst))
+    c.drawRightString(col_x[7] - 4, ty, _fmt_money(sgst))
+    c.drawRightString(col_x[8] - 4, ty, _fmt_money(total_after_tax))
 
     y -= table_h + 6
 
@@ -426,7 +427,7 @@ def generate_gst_tax_invoice_pdf(
         ("Taxable Amount", _fmt_money(taxable)),
         ("Add : CGST", _fmt_money(cgst)),
         ("Add : SGST", _fmt_money(sgst)),
-        ("Total Tax", _fmt_money(cgst + sgst)),
+        ("Total Tax", _fmt_money(total_tax)),
         ("Total Amount After Tax", f"Rs. {_fmt_money(total_after_tax)}"),
     ]
     sy = y - 14
