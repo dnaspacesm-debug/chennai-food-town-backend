@@ -7,6 +7,9 @@ class ExcelUploadResponse(BaseModel):
     status: str = "success"
     billing_month: str
     shops_upserted: int
+    created_count: int = 0
+    updated_count: int = 0
+    skipped_count: int = 0
     eb_records_upserted: int
     bills_upserted: int
     total_uploads: int = 0
@@ -22,6 +25,9 @@ class UploadHistoryItem(BaseModel):
     uploaded_at: str
     billing_month: str
     shops_upserted: int
+    created_count: int = 0
+    updated_count: int = 0
+    skipped_count: int = 0
     eb_records_upserted: int
     bills_upserted: int
 

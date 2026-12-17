@@ -142,8 +142,8 @@ def _slugify(name: str) -> str:
     return cleaned or "Shop"
 
 
-def get_next_invoice_number(db: Database, base_seq: int = 107) -> int:
-    """Atomically increment and return the daily sequential invoice number (108, 109, ...)."""
+def get_next_invoice_number(db: Database, base_seq: int = -1) -> int:
+    """Atomically increment and return the sequential invoice number starting from 0 (0, 1, 2, ...)."""
     counters = db["counters"]
     counter_id = "tax_invoice_number"
     if hasattr(counters, "find_one_and_update"):
@@ -169,6 +169,18 @@ def get_next_invoice_number(db: Database, base_seq: int = 107) -> int:
     next_seq = int(existing.get("seq", base_seq)) + 1
     counters.update_one({"_id": counter_id}, {"$set": {"seq": next_seq}})
     return next_seq
+
+
+def reset_invoice_counter(db: Database, start_before: int = -1) -> int:
+    """Reset the invoice counter so the next generated invoice number is 0."""
+    counters = db["counters"]
+    counter_id = "tax_invoice_number"
+    counters.update_one(
+        {"_id": counter_id},
+        {"$set": {"seq": start_before}},
+        upsert=True,
+    )
+    return start_before + 1
 
 
 def _draw_cft_circular_logo(c: canvas.Canvas, cx: float, cy: float, radius: float) -> None:
@@ -197,7 +209,7 @@ def generate_gst_tax_invoice_pdf(
     shop: dict[str, Any],
     bill: dict[str, Any],
     billing_month: str,
-    invoice_no: int = 108,
+    invoice_no: int = 0,
 ) -> tuple[bytes, str]:
     """
     Generate the CHENNAI FOOD TOWN - TAX INVOICE (ORIGINAL FOR RECIPIENT) PDF
@@ -358,11 +370,27 @@ def generate_gst_tax_invoice_pdf(
     ry = y - head_h - 14
     c.setFont("Helvetica", 8)
     c.drawCentredString((col_x[0] + col_x[1]) / 2, ry, "1")
+    shop_nums = shop.get("shop_numbers") or []
+    raw_shop_num = (
+        shop.get("shop_number")
+        or shop.get("shop_no")
+        or shop.get("unit_no")
+        or (", ".join(str(n).strip() for n in shop_nums if str(n).strip()) if shop_nums else "")
+        or shop.get("shop_numbers_raw")
+        or ""
+    )
+    actual_shop_number = str(raw_shop_num).strip()
+    if actual_shop_number.lower().startswith("shop "):
+        actual_shop_number = actual_shop_number[5:].strip()
+    product_title = (
+        f"Chennai Food Town Shop - {actual_shop_number}"
+        if actual_shop_number
+        else "Chennai Food Town Shop"
+    )
     c.setFont("Helvetica-Bold", 8)
-    c.drawString(col_x[1] + 4, ry, "LICENSING FEE / MINIMUM")
-    c.drawString(col_x[1] + 4, ry - 11, "GUARANTEE")
+    c.drawString(col_x[1] + 4, ry, product_title)
     c.setFont("Helvetica-Oblique", 8)
-    c.drawString(col_x[1] + 4, ry - 22, _format_for_month(billing_month))
+    c.drawString(col_x[1] + 4, ry - 13, _format_for_month(billing_month))
 
     c.setFont("Helvetica", 8)
     c.drawCentredString((col_x[2] + col_x[3]) / 2, ry, "997212")

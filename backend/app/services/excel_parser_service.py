@@ -192,8 +192,8 @@ class _ShopMatcher:
 def _parse_profile_sheet(
     db: Database,
     sheet: Any,
-) -> int:
-    """Parse Profile sheet and upsert valid shop rows into shops collection."""
+) -> dict[str, int]:
+    """Parse Profile sheet and upsert valid shop rows into shops collection by unique shop_number."""
     ensure_shop_indexes(db)
     rows = list(sheet.iter_rows(values_only=True))
     header_idx: Optional[int] = None
@@ -219,23 +219,50 @@ def _parse_profile_sheet(
                 return row[col_map[name]]
         return None
 
-    upserted = 0
-    existing_by_norm = {
-        normalize_shop_name(doc.get("shop_name")): doc
-        for doc in db[SHOPS_COLLECTION].find()
-    }
+    created_count = 0
+    updated_count = 0
+    skipped_count = 0
+    existing_by_shop_num: dict[str, dict[str, Any]] = {}
+    existing_by_norm: dict[str, dict[str, Any]] = {}
+    for doc in db[SHOPS_COLLECTION].find():
+        norm_key = normalize_shop_name(doc.get("shop_name"))
+        if norm_key:
+            existing_by_norm[norm_key] = doc
+        doc_nums = doc.get("shop_numbers") or parse_shop_numbers(doc.get("shop_numbers_raw"))
+        for num in doc_nums:
+            num_key = str(num).strip().lower()
+            if num_key:
+                existing_by_shop_num[num_key] = doc
 
     for row in rows[header_idx + 1 :]:
         sno = safe_int(_get_col(row, "sno", "s.no", "s no"))
         shop_name = safe_str(_get_col(row, "shop name"))
         # Strict filter: ignore bottom/side reference tables or non-shop blocks
         if sno is None or sno < 1 or not shop_name:
+            if any(cell is not None and str(cell).strip() for cell in row) and (sno is not None and sno >= 1):
+                skipped_count += 1
             continue
 
         shop_numbers_raw = safe_str(_get_col(row, "shop number", "tpk shop no")) or ""
+        parsed_nums = parse_shop_numbers(shop_numbers_raw)
         norm_name = normalize_shop_name(shop_name)
-        existing = existing_by_norm.get(norm_name)
+
+        existing: Optional[dict[str, Any]] = None
+        for num in parsed_nums:
+            existing = existing_by_shop_num.get(num.lower())
+            if existing is not None:
+                break
+        if existing is None:
+            existing = existing_by_norm.get(norm_name)
+
         aliases = list(existing.get("aliases", [])) if existing else []
+        if (
+            existing is not None
+            and existing.get("shop_name")
+            and normalize_shop_name(existing.get("shop_name")) != norm_name
+            and existing.get("shop_name") not in aliases
+        ):
+            aliases.append(existing["shop_name"])
 
         doc = build_shop_document(
             sno=sno,
@@ -272,13 +299,25 @@ def _parse_profile_sheet(
         if existing is not None:
             doc["created_at"] = existing.get("created_at", doc["created_at"])
             db[SHOPS_COLLECTION].update_one({"_id": existing["_id"]}, {"$set": doc})
+            doc["_id"] = existing["_id"]
+            existing_by_norm[norm_name] = doc
+            for num in parsed_nums:
+                existing_by_shop_num[num.lower()] = doc
+            updated_count += 1
         else:
             res = db[SHOPS_COLLECTION].insert_one(doc)
             doc["_id"] = res.inserted_id
             existing_by_norm[norm_name] = doc
-        upserted += 1
+            for num in parsed_nums:
+                existing_by_shop_num[num.lower()] = doc
+            created_count += 1
 
-    return upserted
+    return {
+        "shops_upserted": created_count + updated_count,
+        "created_count": created_count,
+        "updated_count": updated_count,
+        "skipped_count": skipped_count,
+    }
 
 
 def _parse_eb_sno_key(val: Any) -> Optional[tuple[int, Optional[int], str]]:
@@ -724,7 +763,8 @@ def parse_and_import_excel(
         if profile_sheet is None:
             raise ExcelParsingError("Missing required 'Profile' sheet in Excel workbook.")
 
-        shops_upserted = _parse_profile_sheet(db, profile_sheet)
+        profile_stats = _parse_profile_sheet(db, profile_sheet)
+        shops_upserted = profile_stats["shops_upserted"]
         matcher = _ShopMatcher(db)
 
         eb_sheet = _find_sheet(workbook, "EB")
@@ -769,6 +809,9 @@ def parse_and_import_excel(
         "status": "success",
         "billing_month": target_month,
         "shops_upserted": shops_upserted,
+        "created_count": profile_stats["created_count"],
+        "updated_count": profile_stats["updated_count"],
+        "skipped_count": profile_stats["skipped_count"],
         "eb_records_upserted": eb_records_upserted,
         "bills_upserted": bills_upserted,
         "warnings": warnings,

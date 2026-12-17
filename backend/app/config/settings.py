@@ -53,6 +53,10 @@ class Settings(BaseSettings):
         ge=300,
         description="Token lifetime in seconds (default 7 days).",
     )
+    FRONTEND_ORIGIN: str = Field(
+        default="",
+        description="Comma-separated list of allowed CORS frontend origins.",
+    )
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILE_PATH,

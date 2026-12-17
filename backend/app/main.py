@@ -59,9 +59,11 @@ app = FastAPI(
 _allowed_origins = [
     "http://127.0.0.1:8000",
     "http://localhost:8000",
+    "http://127.0.0.1:5500",
+    "http://localhost:5500",
     "https://property-management-system-zeta.vercel.app",
 ]
-_extra_origins = os.getenv("FRONTEND_ORIGIN", "").strip()
+_extra_origins = (settings.FRONTEND_ORIGIN or os.getenv("FRONTEND_ORIGIN", "")).strip()
 for _origin in _extra_origins.split(","):
     _cleaned_origin = _origin.strip().rstrip("/")
     if _cleaned_origin and _cleaned_origin not in _allowed_origins:

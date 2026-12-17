@@ -49,9 +49,28 @@ def _sync_dynamic_status_if_needed(db: Database, doc: dict[str, Any]) -> dict[st
     return serialized
 
 
+def _find_shop_by_normalized_number(
+    db: Database, shop_numbers_raw: str
+) -> Optional[dict[str, Any]]:
+    incoming_nums = {n.lower() for n in parse_shop_numbers(shop_numbers_raw)}
+    if not incoming_nums:
+        return None
+    for doc in db[SHOPS_COLLECTION].find():
+        doc_nums = {
+            n.lower()
+            for n in (doc.get("shop_numbers") or parse_shop_numbers(doc.get("shop_numbers_raw")))
+        }
+        if incoming_nums & doc_nums:
+            return doc
+    return None
+
+
 def create_shop(db: Database, payload: ShopCreate) -> dict[str, Any]:
-    """Create a new shop record after checking for duplicate shop names."""
+    """Create a new shop record after checking for duplicate shop numbers and names."""
     ensure_shop_indexes(db)
+    existing_by_num = _find_shop_by_normalized_number(db, payload.shop_numbers_raw)
+    if existing_by_num is not None:
+        raise ValidationError("A shop with this shop number already exists.")
     existing = _find_shop_by_normalized_name(db, payload.shop_name)
     if existing is not None:
         raise ConflictError(f"Shop with name '{payload.shop_name}' already exists.")

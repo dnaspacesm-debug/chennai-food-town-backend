@@ -24,6 +24,7 @@ from ..services.auth_service import (
     update_role_permissions,
     update_user,
 )
+from ..services.invoice_pdf_service import reset_invoice_counter
 from ..services.exceptions import ValidationError
 
 router = APIRouter(tags=["Auth & RBAC"])
@@ -91,6 +92,25 @@ def create_user_endpoint(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
+@router.post("/invoices/reset-counter", status_code=status.HTTP_200_OK)
+def reset_invoice_counter_endpoint(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Reset the sequential GST tax invoice counter so the next invoice number is 0 (Owner only)."""
+    if current_user.get("role") != "Owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner can reset the invoice counter.",
+        )
+    next_invoice_no = reset_invoice_counter(db)
+    return {
+        "status": "ok",
+        "next_invoice_no": next_invoice_no,
+        "message": "Invoice counter reset; next generated invoice will be 0.",
+    }
+
+
 @router.put("/users/{user_id}", response_model=UserPublic, status_code=status.HTTP_200_OK)
 def update_user_endpoint(
     user_id: str,
@@ -103,6 +123,25 @@ def update_user_endpoint(
         return UserPublic(**update_user(db, current_user["role"], user_id, payload))
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@router.post("/invoices/reset-counter", status_code=status.HTTP_200_OK)
+def reset_invoice_counter_endpoint(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Reset the sequential GST tax invoice counter so the next invoice number is 0 (Owner only)."""
+    if current_user.get("role") != "Owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner can reset the invoice counter.",
+        )
+    next_invoice_no = reset_invoice_counter(db)
+    return {
+        "status": "ok",
+        "next_invoice_no": next_invoice_no,
+        "message": "Invoice counter reset; next generated invoice will be 0.",
+    }
 
 
 @router.get(
@@ -137,3 +176,22 @@ def update_role_permissions_endpoint(
         return RolePermissionsResponse(all_roles_permissions=perms)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@router.post("/invoices/reset-counter", status_code=status.HTTP_200_OK)
+def reset_invoice_counter_endpoint(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Reset the sequential GST tax invoice counter so the next invoice number is 0 (Owner only)."""
+    if current_user.get("role") != "Owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner can reset the invoice counter.",
+        )
+    next_invoice_no = reset_invoice_counter(db)
+    return {
+        "status": "ok",
+        "next_invoice_no": next_invoice_no,
+        "message": "Invoice counter reset; next generated invoice will be 0.",
+    }

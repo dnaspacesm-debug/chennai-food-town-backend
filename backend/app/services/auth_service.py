@@ -342,6 +342,8 @@ def update_user(db: Database, actor_role: str, user_id: str, payload: Any) -> di
     if payload.assigned_shops is not None:
         updates["assigned_shops"] = list(payload.assigned_shops)
     if payload.is_active is not None:
+        if existing.get("role") == "Owner" and not bool(payload.is_active):
+            raise ValidationError("The Owner account cannot be disabled.")
         updates["is_active"] = bool(payload.is_active)
         if not updates["is_active"]:
             updates["token_version"] = int(existing.get("token_version", 0)) + 1

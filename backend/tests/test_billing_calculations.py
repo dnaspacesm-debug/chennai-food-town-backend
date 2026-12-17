@@ -713,7 +713,7 @@ def test_send_bill_emails_template_type_gst_vs_invoice(api_client, monkeypatch) 
         from datetime import datetime
         from zoneinfo import ZoneInfo
         today_slug = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d-%m-%y")
-        assert f"Invoice_108-Bubble-Bliss-{today_slug}.pdf" in raw_inv_msg
+        assert f"Invoice_0-Bubble-Bliss-{today_slug}.pdf" in raw_inv_msg
 
         # 2. template_type = "gst" -> sends green-header HTML table
         resp_gst = api_client.post(
@@ -830,7 +830,7 @@ def test_daily_invoice_numbering_increments_and_records_audit_fields(
         )
         assert r1.status_code == 200
         bill_after_1 = fake_db["monthly_bills"].find_one({"shop_id": s1["id"]})
-        assert bill_after_1["last_invoice_no"] == 108
+        assert bill_after_1["last_invoice_no"] == 0
         assert bill_after_1["last_invoice_date"] is not None
 
         r2 = api_client.post(
@@ -843,5 +843,5 @@ def test_daily_invoice_numbering_increments_and_records_audit_fields(
         )
         assert r2.status_code == 200
         bill_after_2 = fake_db["monthly_bills"].find_one({"shop_id": s1["id"]})
-        assert bill_after_2["last_invoice_no"] == 109
+        assert bill_after_2["last_invoice_no"] == 1
 
