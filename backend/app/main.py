@@ -22,6 +22,7 @@ from .database.connection import (
 from .models.common import parse_object_id
 from .routes import api_v1_router
 from .routes.auth_routes import router as auth_router
+from .routes.eb_routes import router as eb_router
 from .services.auth_service import USERS_COLLECTION, decode_access_token
 from .services.exceptions import (
     ConflictError,
@@ -74,7 +75,7 @@ app.add_middleware(
     allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Preview-Role"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
@@ -173,6 +174,7 @@ def database_error_handler(_: Request, exc: DatabaseConnectionError) -> JSONResp
 
 app.include_router(api_v1_router)
 app.include_router(auth_router, prefix="/api")
+app.include_router(eb_router, prefix="/api")
 
 FRONTEND_DIR = BACKEND_DIR.parent / "frontend"
 if FRONTEND_DIR.is_dir():

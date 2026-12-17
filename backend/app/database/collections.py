@@ -8,6 +8,7 @@ EB_READINGS_COLLECTION = "eb_readings"
 MONTHLY_BILLS_COLLECTION = "monthly_bills"
 UPLOAD_HISTORY_COLLECTION = "upload_history"
 BILL_REVISIONS_COLLECTION = "bill_revisions"
+AUDIT_LOGS_COLLECTION = "audit_logs"
 
 
 def ensure_upload_history_indexes(db: Database) -> None:

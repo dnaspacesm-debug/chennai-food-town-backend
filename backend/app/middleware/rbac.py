@@ -1,6 +1,6 @@
 from typing import Any, Callable, Literal, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pymongo.database import Database
 
@@ -20,6 +20,7 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_current_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
@@ -58,6 +59,9 @@ def get_current_user(
     all_perms = get_all_role_permissions(db)
     user["permissions"] = all_perms.get(user["role"], {m: "none" for m in MODULES})
     user["all_roles_permissions"] = all_perms
+    preview_hdr = (request.headers.get("X-Preview-Role") or "").strip()
+    if user["role"] == "Owner" and preview_hdr and preview_hdr in all_perms:
+        user["preview_role"] = preview_hdr
     return user
 
 

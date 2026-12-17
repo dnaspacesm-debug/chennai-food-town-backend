@@ -1,3 +1,4 @@
+import calendar
 from datetime import date
 from typing import Any, Optional
 
@@ -14,7 +15,12 @@ from ..models.eb_model import (
     serialize_eb_reading,
     summarize_eb_meters,
 )
-from ..schemas.eb_schema import EBReadingUpsert, SubMeterCreate, SubMeterUpdate
+from ..schemas.eb_schema import (
+    DateWiseEBCreate,
+    EBReadingUpsert,
+    SubMeterCreate,
+    SubMeterUpdate,
+)
 from ..utils.date_helpers import utc_now
 from ..utils.parsers import clean_optional_billing_month, normalize_billing_month
 from .billing_service import sync_eb_charges_for_month
@@ -400,6 +406,204 @@ def upsert_eb_readings(
     return serialized
 
 
+def _parse_iso_date_strict(value: str, field_name: str) -> date:
+    text = (value or "").strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name} '{value}'. Use YYYY-MM-DD format.") from exc
+
+
+def get_previous_eb_reading_before_date(
+    db: Database,
+    *,
+    shop_id: str,
+    from_date: str,
+    meter_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find the latest saved EB closing reading strictly before `from_date` for a shop/meter."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(from_date, "from_date")
+    get_shop_by_id(db, shop_id)
+
+    docs = list(db[EB_READINGS_COLLECTION].find({"shop_id": shop_id}))
+    best_candidate: Optional[tuple[date, float, str]] = None
+
+    for doc in docs:
+        meters = doc.get("meters") or []
+        if not meters:
+            continue
+        target_meter = None
+        if meter_id:
+            target_meter = next((m for m in meters if m.get("meter_id") == meter_id), None)
+        else:
+            target_meter = meters[0]
+        if target_meter is None:
+            continue
+
+        eff_date: Optional[date] = None
+        raw_date = target_meter.get("to_date") or doc.get("to_date") or doc.get("reading_date")
+        if raw_date:
+            try:
+                eff_date = date.fromisoformat(str(raw_date).strip()[:10])
+            except ValueError:
+                eff_date = None
+        if eff_date is None:
+            b_month = str(doc.get("billing_month") or "").strip()
+            if len(b_month) == 7 and "-" in b_month:
+                try:
+                    yr, mo = map(int, b_month.split("-"))
+                    last_day = calendar.monthrange(yr, mo)[1]
+                    eff_date = date(yr, mo, last_day)
+                except ValueError:
+                    eff_date = None
+        if eff_date is None or eff_date >= from_dt:
+            continue
+
+        closing = round(float(target_meter.get("current_reading", 0.0) or 0.0), 2)
+        if best_candidate is None or eff_date > best_candidate[0]:
+            best_candidate = (eff_date, closing, eff_date.isoformat())
+
+    if best_candidate is None:
+        return {"found": False, "previous_reading": None}
+    return {
+        "found": True,
+        "previous_reading": best_candidate[1],
+        "last_reading_date": best_candidate[2],
+    }
+
+
+def save_date_wise_eb_reading(
+    db: Database,
+    payload: DateWiseEBCreate,
+) -> dict[str, Any]:
+    """Validate, calculate, persist a date-range EB reading, and sync monthly billing."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(payload.from_date, "from_date")
+    to_dt = _parse_iso_date_strict(payload.to_date, "to_date")
+    if to_dt < from_dt:
+        raise ValidationError("to_date must be on or after from_date.")
+
+    prev_val = round(float(payload.previous_reading), 2)
+    curr_val = round(float(payload.current_reading), 2)
+    if curr_val < prev_val:
+        raise ValidationError("current_reading must be greater than or equal to previous_reading.")
+
+    billing_month = _require_valid_month(payload.month)
+    shop = get_shop_by_id(db, payload.shop_id)
+    agreement_start_month = _get_agreement_start_month(shop)
+    if _is_before_agreement(billing_month, agreement_start_month):
+        raise ValidationError(
+            f"EB reading cannot be saved before shop agreement start ({agreement_start_month})."
+        )
+
+    days_count = (to_dt - from_dt).days + 1
+    consumed_units = round(curr_val - prev_val, 2)
+    rate_val = round(float(payload.unit_rate), 4)
+    eb_amount = round(consumed_units * rate_val, 2)
+
+    target_meter_id = (payload.meter_id or "").strip() or "main_1"
+    existing = db[EB_READINGS_COLLECTION].find_one(
+        {"shop_id": shop["id"], "billing_month": billing_month}
+    )
+
+    meters: list[dict[str, Any]] = list(existing.get("meters") or []) if existing else []
+    existing_idx = next(
+        (idx for idx, m in enumerate(meters) if m.get("meter_id") == target_meter_id),
+        None,
+    )
+    meter_type = (
+        meters[existing_idx].get("meter_type", "main")
+        if existing_idx is not None
+        else ("sub" if target_meter_id.startswith("sub_") else "main")
+    )
+    meter_name = (
+        (payload.meter_name or "").strip()
+        or (meters[existing_idx].get("meter_name") if existing_idx is not None else None)
+        or "Main Meter Reading - 1"
+    )
+    updated_meter = {
+        "meter_id": target_meter_id,
+        "meter_name": meter_name,
+        "meter_type": meter_type,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "units": consumed_units,
+        "unit_rate": rate_val,
+        "amount": eb_amount,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+    }
+    if existing_idx is not None:
+        meters[existing_idx] = updated_meter
+    else:
+        meters.append(updated_meter)
+
+    total_units, total_eb_charges = summarize_eb_meters(meters)
+    now = utc_now()
+    if existing is None:
+        doc = build_eb_document(
+            shop_id=shop["id"],
+            shop_name=shop["shop_name"],
+            billing_month=billing_month,
+            meters=meters,
+            unit_rate=rate_val,
+            reading_date=to_dt.isoformat(),
+        )
+        doc["from_date"] = from_dt.isoformat()
+        doc["to_date"] = to_dt.isoformat()
+        doc["days_count"] = days_count
+        res = db[EB_READINGS_COLLECTION].insert_one(doc)
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": res.inserted_id})
+    else:
+        db[EB_READINGS_COLLECTION].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "shop_name": shop["shop_name"],
+                    "reading_date": to_dt.isoformat(),
+                    "from_date": from_dt.isoformat(),
+                    "to_date": to_dt.isoformat(),
+                    "days_count": days_count,
+                    "meters": meters,
+                    "total_units": total_units,
+                    "unit_rate": rate_val,
+                    "total_eb_charges": total_eb_charges,
+                    "updated_at": now,
+                }
+            },
+        )
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": existing["_id"]})
+
+    assert saved_doc is not None
+    sync_eb_charges_for_month(
+        db,
+        shop_id=shop["id"],
+        billing_month=billing_month,
+        total_eb_charges=total_eb_charges,
+    )
+    serialized = _attach_agreement_meta(serialize_eb_reading(saved_doc), agreement_start_month)
+    return {
+        "shop_id": shop["id"],
+        "shop_name": shop["shop_name"],
+        "shop_numbers": shop.get("shop_numbers", []),
+        "billing_month": billing_month,
+        "meter_id": target_meter_id,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "consumed_units": consumed_units,
+        "unit_rate": rate_val,
+        "eb_amount": eb_amount,
+        "total_units": total_units,
+        "total_eb_charges": total_eb_charges,
+        "record": serialized,
+    }
+
+
 def add_sub_meter(
     db: Database,
     shop_id: str,
@@ -486,6 +690,204 @@ def add_sub_meter(
     serialized = _attach_agreement_meta(serialize_eb_reading(saved), agreement_start)
     sync_eb_charges_for_month(db, shop_id, normalized_month, serialized["total_eb_charges"])
     return serialized
+
+
+def _parse_iso_date_strict(value: str, field_name: str) -> date:
+    text = (value or "").strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name} '{value}'. Use YYYY-MM-DD format.") from exc
+
+
+def get_previous_eb_reading_before_date(
+    db: Database,
+    *,
+    shop_id: str,
+    from_date: str,
+    meter_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find the latest saved EB closing reading strictly before `from_date` for a shop/meter."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(from_date, "from_date")
+    get_shop_by_id(db, shop_id)
+
+    docs = list(db[EB_READINGS_COLLECTION].find({"shop_id": shop_id}))
+    best_candidate: Optional[tuple[date, float, str]] = None
+
+    for doc in docs:
+        meters = doc.get("meters") or []
+        if not meters:
+            continue
+        target_meter = None
+        if meter_id:
+            target_meter = next((m for m in meters if m.get("meter_id") == meter_id), None)
+        else:
+            target_meter = meters[0]
+        if target_meter is None:
+            continue
+
+        eff_date: Optional[date] = None
+        raw_date = target_meter.get("to_date") or doc.get("to_date") or doc.get("reading_date")
+        if raw_date:
+            try:
+                eff_date = date.fromisoformat(str(raw_date).strip()[:10])
+            except ValueError:
+                eff_date = None
+        if eff_date is None:
+            b_month = str(doc.get("billing_month") or "").strip()
+            if len(b_month) == 7 and "-" in b_month:
+                try:
+                    yr, mo = map(int, b_month.split("-"))
+                    last_day = calendar.monthrange(yr, mo)[1]
+                    eff_date = date(yr, mo, last_day)
+                except ValueError:
+                    eff_date = None
+        if eff_date is None or eff_date >= from_dt:
+            continue
+
+        closing = round(float(target_meter.get("current_reading", 0.0) or 0.0), 2)
+        if best_candidate is None or eff_date > best_candidate[0]:
+            best_candidate = (eff_date, closing, eff_date.isoformat())
+
+    if best_candidate is None:
+        return {"found": False, "previous_reading": None}
+    return {
+        "found": True,
+        "previous_reading": best_candidate[1],
+        "last_reading_date": best_candidate[2],
+    }
+
+
+def save_date_wise_eb_reading(
+    db: Database,
+    payload: DateWiseEBCreate,
+) -> dict[str, Any]:
+    """Validate, calculate, persist a date-range EB reading, and sync monthly billing."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(payload.from_date, "from_date")
+    to_dt = _parse_iso_date_strict(payload.to_date, "to_date")
+    if to_dt < from_dt:
+        raise ValidationError("to_date must be on or after from_date.")
+
+    prev_val = round(float(payload.previous_reading), 2)
+    curr_val = round(float(payload.current_reading), 2)
+    if curr_val < prev_val:
+        raise ValidationError("current_reading must be greater than or equal to previous_reading.")
+
+    billing_month = _require_valid_month(payload.month)
+    shop = get_shop_by_id(db, payload.shop_id)
+    agreement_start_month = _get_agreement_start_month(shop)
+    if _is_before_agreement(billing_month, agreement_start_month):
+        raise ValidationError(
+            f"EB reading cannot be saved before shop agreement start ({agreement_start_month})."
+        )
+
+    days_count = (to_dt - from_dt).days + 1
+    consumed_units = round(curr_val - prev_val, 2)
+    rate_val = round(float(payload.unit_rate), 4)
+    eb_amount = round(consumed_units * rate_val, 2)
+
+    target_meter_id = (payload.meter_id or "").strip() or "main_1"
+    existing = db[EB_READINGS_COLLECTION].find_one(
+        {"shop_id": shop["id"], "billing_month": billing_month}
+    )
+
+    meters: list[dict[str, Any]] = list(existing.get("meters") or []) if existing else []
+    existing_idx = next(
+        (idx for idx, m in enumerate(meters) if m.get("meter_id") == target_meter_id),
+        None,
+    )
+    meter_type = (
+        meters[existing_idx].get("meter_type", "main")
+        if existing_idx is not None
+        else ("sub" if target_meter_id.startswith("sub_") else "main")
+    )
+    meter_name = (
+        (payload.meter_name or "").strip()
+        or (meters[existing_idx].get("meter_name") if existing_idx is not None else None)
+        or "Main Meter Reading - 1"
+    )
+    updated_meter = {
+        "meter_id": target_meter_id,
+        "meter_name": meter_name,
+        "meter_type": meter_type,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "units": consumed_units,
+        "unit_rate": rate_val,
+        "amount": eb_amount,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+    }
+    if existing_idx is not None:
+        meters[existing_idx] = updated_meter
+    else:
+        meters.append(updated_meter)
+
+    total_units, total_eb_charges = summarize_eb_meters(meters)
+    now = utc_now()
+    if existing is None:
+        doc = build_eb_document(
+            shop_id=shop["id"],
+            shop_name=shop["shop_name"],
+            billing_month=billing_month,
+            meters=meters,
+            unit_rate=rate_val,
+            reading_date=to_dt.isoformat(),
+        )
+        doc["from_date"] = from_dt.isoformat()
+        doc["to_date"] = to_dt.isoformat()
+        doc["days_count"] = days_count
+        res = db[EB_READINGS_COLLECTION].insert_one(doc)
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": res.inserted_id})
+    else:
+        db[EB_READINGS_COLLECTION].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "shop_name": shop["shop_name"],
+                    "reading_date": to_dt.isoformat(),
+                    "from_date": from_dt.isoformat(),
+                    "to_date": to_dt.isoformat(),
+                    "days_count": days_count,
+                    "meters": meters,
+                    "total_units": total_units,
+                    "unit_rate": rate_val,
+                    "total_eb_charges": total_eb_charges,
+                    "updated_at": now,
+                }
+            },
+        )
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": existing["_id"]})
+
+    assert saved_doc is not None
+    sync_eb_charges_for_month(
+        db,
+        shop_id=shop["id"],
+        billing_month=billing_month,
+        total_eb_charges=total_eb_charges,
+    )
+    serialized = _attach_agreement_meta(serialize_eb_reading(saved_doc), agreement_start_month)
+    return {
+        "shop_id": shop["id"],
+        "shop_name": shop["shop_name"],
+        "shop_numbers": shop.get("shop_numbers", []),
+        "billing_month": billing_month,
+        "meter_id": target_meter_id,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "consumed_units": consumed_units,
+        "unit_rate": rate_val,
+        "eb_amount": eb_amount,
+        "total_units": total_units,
+        "total_eb_charges": total_eb_charges,
+        "record": serialized,
+    }
 
 
 def update_sub_meter(
@@ -586,6 +988,204 @@ def update_sub_meter(
     return serialized
 
 
+def _parse_iso_date_strict(value: str, field_name: str) -> date:
+    text = (value or "").strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name} '{value}'. Use YYYY-MM-DD format.") from exc
+
+
+def get_previous_eb_reading_before_date(
+    db: Database,
+    *,
+    shop_id: str,
+    from_date: str,
+    meter_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find the latest saved EB closing reading strictly before `from_date` for a shop/meter."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(from_date, "from_date")
+    get_shop_by_id(db, shop_id)
+
+    docs = list(db[EB_READINGS_COLLECTION].find({"shop_id": shop_id}))
+    best_candidate: Optional[tuple[date, float, str]] = None
+
+    for doc in docs:
+        meters = doc.get("meters") or []
+        if not meters:
+            continue
+        target_meter = None
+        if meter_id:
+            target_meter = next((m for m in meters if m.get("meter_id") == meter_id), None)
+        else:
+            target_meter = meters[0]
+        if target_meter is None:
+            continue
+
+        eff_date: Optional[date] = None
+        raw_date = target_meter.get("to_date") or doc.get("to_date") or doc.get("reading_date")
+        if raw_date:
+            try:
+                eff_date = date.fromisoformat(str(raw_date).strip()[:10])
+            except ValueError:
+                eff_date = None
+        if eff_date is None:
+            b_month = str(doc.get("billing_month") or "").strip()
+            if len(b_month) == 7 and "-" in b_month:
+                try:
+                    yr, mo = map(int, b_month.split("-"))
+                    last_day = calendar.monthrange(yr, mo)[1]
+                    eff_date = date(yr, mo, last_day)
+                except ValueError:
+                    eff_date = None
+        if eff_date is None or eff_date >= from_dt:
+            continue
+
+        closing = round(float(target_meter.get("current_reading", 0.0) or 0.0), 2)
+        if best_candidate is None or eff_date > best_candidate[0]:
+            best_candidate = (eff_date, closing, eff_date.isoformat())
+
+    if best_candidate is None:
+        return {"found": False, "previous_reading": None}
+    return {
+        "found": True,
+        "previous_reading": best_candidate[1],
+        "last_reading_date": best_candidate[2],
+    }
+
+
+def save_date_wise_eb_reading(
+    db: Database,
+    payload: DateWiseEBCreate,
+) -> dict[str, Any]:
+    """Validate, calculate, persist a date-range EB reading, and sync monthly billing."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(payload.from_date, "from_date")
+    to_dt = _parse_iso_date_strict(payload.to_date, "to_date")
+    if to_dt < from_dt:
+        raise ValidationError("to_date must be on or after from_date.")
+
+    prev_val = round(float(payload.previous_reading), 2)
+    curr_val = round(float(payload.current_reading), 2)
+    if curr_val < prev_val:
+        raise ValidationError("current_reading must be greater than or equal to previous_reading.")
+
+    billing_month = _require_valid_month(payload.month)
+    shop = get_shop_by_id(db, payload.shop_id)
+    agreement_start_month = _get_agreement_start_month(shop)
+    if _is_before_agreement(billing_month, agreement_start_month):
+        raise ValidationError(
+            f"EB reading cannot be saved before shop agreement start ({agreement_start_month})."
+        )
+
+    days_count = (to_dt - from_dt).days + 1
+    consumed_units = round(curr_val - prev_val, 2)
+    rate_val = round(float(payload.unit_rate), 4)
+    eb_amount = round(consumed_units * rate_val, 2)
+
+    target_meter_id = (payload.meter_id or "").strip() or "main_1"
+    existing = db[EB_READINGS_COLLECTION].find_one(
+        {"shop_id": shop["id"], "billing_month": billing_month}
+    )
+
+    meters: list[dict[str, Any]] = list(existing.get("meters") or []) if existing else []
+    existing_idx = next(
+        (idx for idx, m in enumerate(meters) if m.get("meter_id") == target_meter_id),
+        None,
+    )
+    meter_type = (
+        meters[existing_idx].get("meter_type", "main")
+        if existing_idx is not None
+        else ("sub" if target_meter_id.startswith("sub_") else "main")
+    )
+    meter_name = (
+        (payload.meter_name or "").strip()
+        or (meters[existing_idx].get("meter_name") if existing_idx is not None else None)
+        or "Main Meter Reading - 1"
+    )
+    updated_meter = {
+        "meter_id": target_meter_id,
+        "meter_name": meter_name,
+        "meter_type": meter_type,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "units": consumed_units,
+        "unit_rate": rate_val,
+        "amount": eb_amount,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+    }
+    if existing_idx is not None:
+        meters[existing_idx] = updated_meter
+    else:
+        meters.append(updated_meter)
+
+    total_units, total_eb_charges = summarize_eb_meters(meters)
+    now = utc_now()
+    if existing is None:
+        doc = build_eb_document(
+            shop_id=shop["id"],
+            shop_name=shop["shop_name"],
+            billing_month=billing_month,
+            meters=meters,
+            unit_rate=rate_val,
+            reading_date=to_dt.isoformat(),
+        )
+        doc["from_date"] = from_dt.isoformat()
+        doc["to_date"] = to_dt.isoformat()
+        doc["days_count"] = days_count
+        res = db[EB_READINGS_COLLECTION].insert_one(doc)
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": res.inserted_id})
+    else:
+        db[EB_READINGS_COLLECTION].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "shop_name": shop["shop_name"],
+                    "reading_date": to_dt.isoformat(),
+                    "from_date": from_dt.isoformat(),
+                    "to_date": to_dt.isoformat(),
+                    "days_count": days_count,
+                    "meters": meters,
+                    "total_units": total_units,
+                    "unit_rate": rate_val,
+                    "total_eb_charges": total_eb_charges,
+                    "updated_at": now,
+                }
+            },
+        )
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": existing["_id"]})
+
+    assert saved_doc is not None
+    sync_eb_charges_for_month(
+        db,
+        shop_id=shop["id"],
+        billing_month=billing_month,
+        total_eb_charges=total_eb_charges,
+    )
+    serialized = _attach_agreement_meta(serialize_eb_reading(saved_doc), agreement_start_month)
+    return {
+        "shop_id": shop["id"],
+        "shop_name": shop["shop_name"],
+        "shop_numbers": shop.get("shop_numbers", []),
+        "billing_month": billing_month,
+        "meter_id": target_meter_id,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "consumed_units": consumed_units,
+        "unit_rate": rate_val,
+        "eb_amount": eb_amount,
+        "total_units": total_units,
+        "total_eb_charges": total_eb_charges,
+        "record": serialized,
+    }
+
+
 def delete_sub_meter(
     db: Database,
     shop_id: str,
@@ -629,3 +1229,201 @@ def delete_sub_meter(
     serialized = _attach_agreement_meta(serialize_eb_reading(saved), agreement_start)
     sync_eb_charges_for_month(db, shop_id, normalized_month, serialized["total_eb_charges"])
     return serialized
+
+
+def _parse_iso_date_strict(value: str, field_name: str) -> date:
+    text = (value or "").strip()
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name} '{value}'. Use YYYY-MM-DD format.") from exc
+
+
+def get_previous_eb_reading_before_date(
+    db: Database,
+    *,
+    shop_id: str,
+    from_date: str,
+    meter_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Find the latest saved EB closing reading strictly before `from_date` for a shop/meter."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(from_date, "from_date")
+    get_shop_by_id(db, shop_id)
+
+    docs = list(db[EB_READINGS_COLLECTION].find({"shop_id": shop_id}))
+    best_candidate: Optional[tuple[date, float, str]] = None
+
+    for doc in docs:
+        meters = doc.get("meters") or []
+        if not meters:
+            continue
+        target_meter = None
+        if meter_id:
+            target_meter = next((m for m in meters if m.get("meter_id") == meter_id), None)
+        else:
+            target_meter = meters[0]
+        if target_meter is None:
+            continue
+
+        eff_date: Optional[date] = None
+        raw_date = target_meter.get("to_date") or doc.get("to_date") or doc.get("reading_date")
+        if raw_date:
+            try:
+                eff_date = date.fromisoformat(str(raw_date).strip()[:10])
+            except ValueError:
+                eff_date = None
+        if eff_date is None:
+            b_month = str(doc.get("billing_month") or "").strip()
+            if len(b_month) == 7 and "-" in b_month:
+                try:
+                    yr, mo = map(int, b_month.split("-"))
+                    last_day = calendar.monthrange(yr, mo)[1]
+                    eff_date = date(yr, mo, last_day)
+                except ValueError:
+                    eff_date = None
+        if eff_date is None or eff_date >= from_dt:
+            continue
+
+        closing = round(float(target_meter.get("current_reading", 0.0) or 0.0), 2)
+        if best_candidate is None or eff_date > best_candidate[0]:
+            best_candidate = (eff_date, closing, eff_date.isoformat())
+
+    if best_candidate is None:
+        return {"found": False, "previous_reading": None}
+    return {
+        "found": True,
+        "previous_reading": best_candidate[1],
+        "last_reading_date": best_candidate[2],
+    }
+
+
+def save_date_wise_eb_reading(
+    db: Database,
+    payload: DateWiseEBCreate,
+) -> dict[str, Any]:
+    """Validate, calculate, persist a date-range EB reading, and sync monthly billing."""
+    ensure_eb_indexes(db)
+    from_dt = _parse_iso_date_strict(payload.from_date, "from_date")
+    to_dt = _parse_iso_date_strict(payload.to_date, "to_date")
+    if to_dt < from_dt:
+        raise ValidationError("to_date must be on or after from_date.")
+
+    prev_val = round(float(payload.previous_reading), 2)
+    curr_val = round(float(payload.current_reading), 2)
+    if curr_val < prev_val:
+        raise ValidationError("current_reading must be greater than or equal to previous_reading.")
+
+    billing_month = _require_valid_month(payload.month)
+    shop = get_shop_by_id(db, payload.shop_id)
+    agreement_start_month = _get_agreement_start_month(shop)
+    if _is_before_agreement(billing_month, agreement_start_month):
+        raise ValidationError(
+            f"EB reading cannot be saved before shop agreement start ({agreement_start_month})."
+        )
+
+    days_count = (to_dt - from_dt).days + 1
+    consumed_units = round(curr_val - prev_val, 2)
+    rate_val = round(float(payload.unit_rate), 4)
+    eb_amount = round(consumed_units * rate_val, 2)
+
+    target_meter_id = (payload.meter_id or "").strip() or "main_1"
+    existing = db[EB_READINGS_COLLECTION].find_one(
+        {"shop_id": shop["id"], "billing_month": billing_month}
+    )
+
+    meters: list[dict[str, Any]] = list(existing.get("meters") or []) if existing else []
+    existing_idx = next(
+        (idx for idx, m in enumerate(meters) if m.get("meter_id") == target_meter_id),
+        None,
+    )
+    meter_type = (
+        meters[existing_idx].get("meter_type", "main")
+        if existing_idx is not None
+        else ("sub" if target_meter_id.startswith("sub_") else "main")
+    )
+    meter_name = (
+        (payload.meter_name or "").strip()
+        or (meters[existing_idx].get("meter_name") if existing_idx is not None else None)
+        or "Main Meter Reading - 1"
+    )
+    updated_meter = {
+        "meter_id": target_meter_id,
+        "meter_name": meter_name,
+        "meter_type": meter_type,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "units": consumed_units,
+        "unit_rate": rate_val,
+        "amount": eb_amount,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+    }
+    if existing_idx is not None:
+        meters[existing_idx] = updated_meter
+    else:
+        meters.append(updated_meter)
+
+    total_units, total_eb_charges = summarize_eb_meters(meters)
+    now = utc_now()
+    if existing is None:
+        doc = build_eb_document(
+            shop_id=shop["id"],
+            shop_name=shop["shop_name"],
+            billing_month=billing_month,
+            meters=meters,
+            unit_rate=rate_val,
+            reading_date=to_dt.isoformat(),
+        )
+        doc["from_date"] = from_dt.isoformat()
+        doc["to_date"] = to_dt.isoformat()
+        doc["days_count"] = days_count
+        res = db[EB_READINGS_COLLECTION].insert_one(doc)
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": res.inserted_id})
+    else:
+        db[EB_READINGS_COLLECTION].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "shop_name": shop["shop_name"],
+                    "reading_date": to_dt.isoformat(),
+                    "from_date": from_dt.isoformat(),
+                    "to_date": to_dt.isoformat(),
+                    "days_count": days_count,
+                    "meters": meters,
+                    "total_units": total_units,
+                    "unit_rate": rate_val,
+                    "total_eb_charges": total_eb_charges,
+                    "updated_at": now,
+                }
+            },
+        )
+        saved_doc = db[EB_READINGS_COLLECTION].find_one({"_id": existing["_id"]})
+
+    assert saved_doc is not None
+    sync_eb_charges_for_month(
+        db,
+        shop_id=shop["id"],
+        billing_month=billing_month,
+        total_eb_charges=total_eb_charges,
+    )
+    serialized = _attach_agreement_meta(serialize_eb_reading(saved_doc), agreement_start_month)
+    return {
+        "shop_id": shop["id"],
+        "shop_name": shop["shop_name"],
+        "shop_numbers": shop.get("shop_numbers", []),
+        "billing_month": billing_month,
+        "meter_id": target_meter_id,
+        "from_date": from_dt.isoformat(),
+        "to_date": to_dt.isoformat(),
+        "days_count": days_count,
+        "previous_reading": prev_val,
+        "current_reading": curr_val,
+        "consumed_units": consumed_units,
+        "unit_rate": rate_val,
+        "eb_amount": eb_amount,
+        "total_units": total_units,
+        "total_eb_charges": total_eb_charges,
+        "record": serialized,
+    }

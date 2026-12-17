@@ -7,6 +7,7 @@ from pymongo.database import Database
 from ..database.connection import get_database
 from ..middleware.rbac import require_permission
 from ..models.bill_model import MONTHLY_BILLS_COLLECTION
+from ..services.audit_service import log_audit
 from ..services.billing_service import ADVANCE_ALERT_ROLES, evaluate_advance_threshold
 from ..schemas.shop_schema import (
     ShopBulkDeleteRequest,
@@ -31,14 +32,23 @@ router = APIRouter(prefix="/shops", tags=["Shops"])
     "",
     response_model=ShopResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission("shops", "write"))],
 )
 def create_shop_endpoint(
     payload: ShopCreate,
+    current_user: dict[str, Any] = Depends(require_permission("shops", "write")),
     db: Database = Depends(get_database),
 ) -> ShopResponse:
     """Create a new shop manually with auto-parsed stall numbers and 11-month expiry."""
-    return ShopResponse(**create_shop(db, payload))
+    created = create_shop(db, payload)
+    log_audit(
+        "shops",
+        "CREATE_SHOP",
+        f"Created shop '{created['shop_name']}' ({created.get('shop_numbers_raw') or '-'})",
+        current_user,
+        target=created["shop_name"],
+        db=db,
+    )
+    return ShopResponse(**created)
 
 
 @router.get(
@@ -77,14 +87,22 @@ def list_shops_endpoint(
     "/bulk-delete",
     response_model=ShopDeleteResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("shops", "write"))],
 )
 def bulk_delete_shops_endpoint(
     payload: ShopBulkDeleteRequest,
+    current_user: dict[str, Any] = Depends(require_permission("shops", "write")),
     db: Database = Depends(get_database),
 ) -> ShopDeleteResponse:
     """Bulk-delete selected shops and cascade-delete their EB readings, bills, and revisions."""
-    return ShopDeleteResponse(**delete_shops_bulk(db, payload.shop_ids))
+    res = delete_shops_bulk(db, payload.shop_ids)
+    log_audit(
+        "shops",
+        "BULK_DELETE_SHOPS",
+        f"Bulk deleted {res.get('deleted_shops', 0)} shop(s), {res.get('deleted_bills', 0)} bill(s), and {res.get('deleted_eb_records', 0)} EB record(s)",
+        current_user,
+        db=db,
+    )
+    return ShopDeleteResponse(**res)
 
 
 @router.get(
@@ -105,27 +123,45 @@ def get_shop_endpoint(
     "/{shop_id}",
     response_model=ShopResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("shops", "write"))],
 )
 def update_shop_endpoint(
     shop_id: str,
     payload: ShopUpdate,
+    current_user: dict[str, Any] = Depends(require_permission("shops", "write")),
     db: Database = Depends(get_database),
 ) -> ShopResponse:
     """Update shop details, agreement date, or billing defaults."""
-    return ShopResponse(**update_shop(db, shop_id, payload))
+    updated = update_shop(db, shop_id, payload)
+    log_audit(
+        "shops",
+        "UPDATE_SHOP",
+        f"Updated shop '{updated['shop_name']}' ({updated.get('shop_numbers_raw') or '-'})",
+        current_user,
+        target=updated["shop_name"],
+        db=db,
+    )
+    return ShopResponse(**updated)
 
 
 @router.delete(
     "/{shop_id}",
     response_model=ShopDeleteResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("shops", "write"))],
 )
 def delete_shop_endpoint(
     shop_id: str,
+    current_user: dict[str, Any] = Depends(require_permission("shops", "write")),
     db: Database = Depends(get_database),
 ) -> ShopDeleteResponse:
     """Delete a shop by ID and cascade-delete all linked EB readings, bills, and revisions."""
-    return ShopDeleteResponse(**delete_shop(db, shop_id))
+    res = delete_shop(db, shop_id)
+    log_audit(
+        "shops",
+        "DELETE_SHOP",
+        f"Deleted shop (id: {shop_id}) and linked EB/billing records",
+        current_user,
+        target=shop_id,
+        db=db,
+    )
+    return ShopDeleteResponse(**res)
 

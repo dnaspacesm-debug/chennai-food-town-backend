@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Optional
+from typing import Any, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -18,6 +18,7 @@ from ..schemas.upload_schema import (
     ExtraExcelUploadResponse,
     UploadHistoryResponse,
 )
+from ..services.audit_service import log_audit
 from ..services.excel_parser_service import (
     get_upload_history,
     parse_and_import_excel,
@@ -65,12 +66,12 @@ def _save_temp_xlsx(file: UploadFile) -> Path:
     "/excel",
     response_model=ExcelUploadResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("upload", "write"))],
 )
 def upload_excel(
     file: UploadFile = File(...),
     billing_month: Optional[str] = Form(default=None),
     mode: str = Form(default="full"),
+    current_user: dict[str, Any] = Depends(require_permission("upload", "write")),
     db: Database = Depends(get_database),
 ) -> ExcelUploadResponse | JSONResponse:
     """
@@ -91,6 +92,14 @@ def upload_excel(
             filename=file.filename or "workbook.xlsx",
             import_result=result,
         )
+        log_audit(
+            "overview",
+            "EXCEL_IMPORT",
+            f"Imported Excel workbook '{file.filename or 'workbook.xlsx'}' for {result.get('billing_month', '-')}: {result.get('created_count', 0)} created, {result.get('updated_count', 0)} updated, {result.get('bills_upserted', 0)} bills",
+            current_user,
+            target=file.filename or "workbook.xlsx",
+            db=db,
+        )
         return ExcelUploadResponse(**result)
     except (HTTPException, ServiceError, DatabaseConnectionError):
         raise
@@ -110,11 +119,11 @@ def upload_excel(
     "/excel-extra",
     response_model=ExtraExcelUploadResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("upload", "write"))],
 )
 def upload_extra_excel(
     file: UploadFile = File(...),
     billing_month: Optional[str] = Form(default=None),
+    current_user: dict[str, Any] = Depends(require_permission("upload", "write")),
     db: Database = Depends(get_database),
 ) -> ExtraExcelUploadResponse | JSONResponse:
     """
@@ -141,6 +150,14 @@ def upload_extra_excel(
             },
         )
         result["total_uploads"] = total_uploads
+        log_audit(
+            "overview",
+            "EXCEL_MERGE",
+            f"Merged extra Excel '{file.filename or 'extra_data.xlsx'}': {result.get('shops_updated', 0)} shop(s) updated, {result.get('sales_bills_updated', 0)} sales bill(s) updated",
+            current_user,
+            target=file.filename or "extra_data.xlsx",
+            db=db,
+        )
         return ExtraExcelUploadResponse(**result)
     except (HTTPException, ServiceError, DatabaseConnectionError):
         raise

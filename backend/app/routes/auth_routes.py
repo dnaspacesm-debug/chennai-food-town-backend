@@ -1,6 +1,6 @@
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pymongo.database import Database
 
 from ..database.connection import get_database
@@ -24,6 +24,7 @@ from ..services.auth_service import (
     update_role_permissions,
     update_user,
 )
+from ..services.audit_service import list_audit_logs, log_audit
 from ..services.invoice_pdf_service import reset_invoice_counter
 from ..services.exceptions import ValidationError
 
@@ -87,7 +88,16 @@ def create_user_endpoint(
 ) -> UserPublic:
     """Create a new staff user account (respecting Owner/Manager hierarchy)."""
     try:
-        return UserPublic(**create_user(db, current_user["role"], payload))
+        created = create_user(db, current_user["role"], payload)
+        log_audit(
+            "access",
+            "CREATE_USER",
+            f"Added user '{created['name']}' ({created['email']}) with role '{created['role']}'",
+            current_user,
+            target=created["email"],
+            db=db,
+        )
+        return UserPublic(**created)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
@@ -109,6 +119,23 @@ def reset_invoice_counter_endpoint(
         "next_invoice_no": next_invoice_no,
         "message": "Invoice counter reset; next generated invoice will be 0.",
     }
+
+
+@router.get("/audit-logs", status_code=status.HTTP_200_OK)
+def get_audit_logs_endpoint(
+    module: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Read-only audit log feed restricted strictly to Owner and Manager."""
+    if current_user.get("role") not in {"Owner", "Manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner and Manager can view audit logs.",
+        )
+    return list_audit_logs(db, module=module, page=page, limit=limit)
 
 
 @router.put("/users/{user_id}", response_model=UserPublic, status_code=status.HTTP_200_OK)
@@ -120,7 +147,33 @@ def update_user_endpoint(
 ) -> UserPublic:
     """Update user name, role, assigned shops, active status, or password."""
     try:
-        return UserPublic(**update_user(db, current_user["role"], user_id, payload))
+        updated = update_user(db, current_user["role"], user_id, payload)
+        if (
+            payload.is_active is not None
+            and payload.role is None
+            and payload.name is None
+            and payload.email is None
+            and payload.assigned_shops is None
+            and payload.password is None
+        ):
+            act = "ENABLE_USER" if updated["is_active"] else "DISABLE_USER"
+            verb = "Enabled" if updated["is_active"] else "Disabled"
+            desc = f"{verb} user '{updated['name']}' ({updated['email']})"
+        elif (
+            payload.role is not None
+            and payload.name is None
+            and payload.email is None
+            and payload.is_active is None
+            and payload.assigned_shops is None
+            and payload.password is None
+        ):
+            act = "CHANGE_ROLE"
+            desc = f"Changed role for '{updated['name']}' ({updated['email']}) to '{updated['role']}'"
+        else:
+            act = "UPDATE_USER"
+            desc = f"Updated user '{updated['name']}' ({updated['email']})"
+        log_audit("access", act, desc, current_user, target=updated["email"], db=db)
+        return UserPublic(**updated)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
@@ -142,6 +195,23 @@ def reset_invoice_counter_endpoint(
         "next_invoice_no": next_invoice_no,
         "message": "Invoice counter reset; next generated invoice will be 0.",
     }
+
+
+@router.get("/audit-logs", status_code=status.HTTP_200_OK)
+def get_audit_logs_endpoint(
+    module: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Read-only audit log feed restricted strictly to Owner and Manager."""
+    if current_user.get("role") not in {"Owner", "Manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner and Manager can view audit logs.",
+        )
+    return list_audit_logs(db, module=module, page=page, limit=limit)
 
 
 @router.get(
@@ -173,6 +243,13 @@ def update_role_permissions_endpoint(
         perms = update_role_permissions(
             db, current_user["role"], payload.permissions_by_role
         )
+        log_audit(
+            "access",
+            "SAVE_PERMISSIONS",
+            "Saved role permissions matrix",
+            current_user,
+            db=db,
+        )
         return RolePermissionsResponse(all_roles_permissions=perms)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
@@ -195,3 +272,20 @@ def reset_invoice_counter_endpoint(
         "next_invoice_no": next_invoice_no,
         "message": "Invoice counter reset; next generated invoice will be 0.",
     }
+
+
+@router.get("/audit-logs", status_code=status.HTTP_200_OK)
+def get_audit_logs_endpoint(
+    module: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: dict[str, Any] = Depends(get_current_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """Read-only audit log feed restricted strictly to Owner and Manager."""
+    if current_user.get("role") not in {"Owner", "Manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Owner and Manager can view audit logs.",
+        )
+    return list_audit_logs(db, module=module, page=page, limit=limit)

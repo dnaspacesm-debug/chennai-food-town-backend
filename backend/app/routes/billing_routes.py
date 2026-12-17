@@ -16,6 +16,7 @@ from ..schemas.bill_schema import (
     SendBillEmailsRequest,
     SendBillEmailsResponse,
 )
+from ..services.audit_service import log_audit
 from ..services.email_service import send_monthly_bill_emails
 from ..services.billing_service import (
     generate_bills,
@@ -53,6 +54,14 @@ def generate_bills_endpoint(
         sales_by_shop=payload.sales_by_shop,
         background_tasks=background_tasks,
         actor_role=current_user["role"],
+    )
+    log_audit(
+        "billing",
+        "GENERATE_BILLS",
+        f"Generated {len(bills)} bill(s) for {billing_month}",
+        current_user,
+        target=billing_month,
+        db=db,
     )
     return BillGenerateResponse(
         billing_month=billing_month,
@@ -121,21 +130,29 @@ def get_bills_report_endpoint(
     "/send-emails",
     response_model=SendBillEmailsResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("billing", "write"))],
 )
 def send_bill_emails_endpoint(
     payload: SendBillEmailsRequest,
+    current_user: dict[str, Any] = Depends(require_permission("billing", "write")),
     db: Database = Depends(get_database),
 ) -> SendBillEmailsResponse:
     """Send HTML monthly billing statements to selected shops from cft.manage@gmail.com."""
-    return SendBillEmailsResponse(
-        **send_monthly_bill_emails(
-            db,
-            billing_month=payload.billing_month,
-            shop_ids=payload.shop_ids,
-            template_type=payload.template_type,
-        )
+    res = send_monthly_bill_emails(
+        db,
+        billing_month=payload.billing_month,
+        shop_ids=payload.shop_ids,
+        template_type=payload.template_type,
     )
+    act = "SEND_INVOICE" if payload.template_type == "invoice" else "SEND_STATEMENT"
+    log_audit(
+        "billing",
+        act,
+        f"Sent {res.get('sent_count', 0)} {payload.template_type} email(s) for {payload.billing_month}",
+        current_user,
+        target=payload.billing_month,
+        db=db,
+    )
+    return SendBillEmailsResponse(**res)
 
 
 @router.get(
@@ -171,15 +188,33 @@ def update_bill_endpoint(
 ) -> BillResponse:
     """Edit monthly sales, billed_days, charges, or payments and recompute all formulas."""
     try:
-        return BillResponse(
-            **update_bill(
-                db,
-                bill_id,
-                payload,
-                background_tasks=background_tasks,
-                actor_role=current_user["role"],
-            )
+        updated = update_bill(
+            db,
+            bill_id,
+            payload,
+            background_tasks=background_tasks,
+            actor_role=current_user["role"],
         )
+        set_fields = payload.model_dump(exclude_none=True)
+        if set(set_fields.keys()) == {"maintenance"}:
+            log_audit(
+                "overview",
+                "UPDATE_MAINTENANCE",
+                f"Saved maintenance ₹{float(payload.maintenance or 0):,.2f} for '{updated.get('shop_name', bill_id)}' ({updated.get('billing_month', '')})",
+                current_user,
+                target=updated.get("shop_name", bill_id),
+                db=db,
+            )
+        else:
+            log_audit(
+                "billing",
+                "UPDATE_BILL",
+                f"Updated billing ledger for '{updated.get('shop_name', bill_id)}' ({updated.get('billing_month', '')})",
+                current_user,
+                target=updated.get("shop_name", bill_id),
+                db=db,
+            )
+        return BillResponse(**updated)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -205,15 +240,22 @@ def prorate_bill_endpoint(
             billed_days=payload.billed_days,
             monthly_sales=payload.monthly_sales,
         )
-        return BillResponse(
-            **update_bill(
-                db,
-                bill_id,
-                update_payload,
-                background_tasks=background_tasks,
-                actor_role=current_user["role"],
-            )
+        updated = update_bill(
+            db,
+            bill_id,
+            update_payload,
+            background_tasks=background_tasks,
+            actor_role=current_user["role"],
         )
+        log_audit(
+            "billing",
+            "PRORATE_BILL",
+            f"Updated billed days ({updated.get('billed_days')}/{updated.get('total_days_in_month')}) for '{updated.get('shop_name', bill_id)}' ({updated.get('billing_month', '')})",
+            current_user,
+            target=updated.get("shop_name", bill_id),
+            db=db,
+        )
+        return BillResponse(**updated)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

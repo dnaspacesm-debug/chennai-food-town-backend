@@ -15,6 +15,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 SIGNATURE_PATH = Path(__file__).resolve().parents[1] / "assets" / "authorised_signature.png"
+LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "cft_logo.png"
 
 _ONES = [
     "",
@@ -225,9 +226,22 @@ def generate_gst_tax_invoice_pdf(
 
     y = height - 18 * mm
 
-    # --- Top Company Header + Red Circular Logo ---
+    # --- Top Company Header + Circular Logo ---
     logo_r = 19.5
-    _draw_cft_circular_logo(c, margin_x + logo_r, y - 14, logo_r)
+    if LOGO_PATH.exists():
+        logo_size = logo_r * 2
+        c.drawImage(
+            ImageReader(str(LOGO_PATH)),
+            margin_x,
+            y - 14 - logo_r,
+            width=logo_size,
+            height=logo_size,
+            preserveAspectRatio=True,
+            anchor="c",
+            mask="auto",
+        )
+    else:
+        _draw_cft_circular_logo(c, margin_x + logo_r, y - 14, logo_r)
 
     text_x = margin_x + logo_r * 2 + 12
     c.setFillColor(dark_text)

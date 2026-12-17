@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class MeterReadingInput(BaseModel):
@@ -26,6 +26,27 @@ class MeterResponse(BaseModel):
     units: float
     unit_rate: float
     amount: float
+    from_date: Optional[str] = None
+    to_date: Optional[str] = None
+    days_count: Optional[int] = None
+
+
+class DateWiseEBCreate(BaseModel):
+    """Payload to save a date-range EB reading and auto-calculate units & charges."""
+
+    shop_id: str = Field(..., min_length=1)
+    meter_id: Optional[str] = None
+    meter_name: Optional[str] = None
+    month: str = Field(
+        ...,
+        min_length=6,
+        validation_alias=AliasChoices("month", "billing_month"),
+    )
+    from_date: str = Field(..., min_length=10)
+    to_date: str = Field(..., min_length=10)
+    previous_reading: float = Field(..., ge=0.0)
+    current_reading: float = Field(..., ge=0.0)
+    unit_rate: float = Field(default=14.5, gt=0.0)
 
 
 class EBReadingUpsert(BaseModel):
@@ -74,6 +95,9 @@ class EBReadingResponse(BaseModel):
     total_units: float
     unit_rate: float
     total_eb_charges: float
+    from_date: Optional[str] = None
+    to_date: Optional[str] = None
+    days_count: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
