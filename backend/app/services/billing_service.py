@@ -487,6 +487,7 @@ def generate_bills(
     sales_by_shop: Optional[dict[str, float]] = None,
     background_tasks: Optional[BackgroundTasks] = None,
     actor_role: Optional[str] = None,
+    skip_existing: bool = False,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """
     Generate or refresh monthly bills for a specific shop or all Active shops,
@@ -516,6 +517,8 @@ def generate_bills(
         existing = db[MONTHLY_BILLS_COLLECTION].find_one(
             {"shop_id": sid, "billing_month": normalized_month}
         )
+        if skip_existing and existing is not None:
+            continue
         eb_doc = db[EB_READINGS_COLLECTION].find_one(
             {"shop_id": sid, "billing_month": normalized_month}
         )

@@ -21,6 +21,7 @@ from ..services.shop_service import (
     delete_shop,
     delete_shops_bulk,
     get_shop_by_id,
+    list_deleted_slots,
     list_shops,
     update_shop,
 )
@@ -103,6 +104,18 @@ def bulk_delete_shops_endpoint(
         db=db,
     )
     return ShopDeleteResponse(**res)
+
+
+@router.get(
+    "/deleted-slots",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission("shops", "view"))],
+)
+def list_deleted_slots_endpoint(
+    db: Database = Depends(get_database),
+) -> list[dict[str, Any]]:
+    """Return last known shop_size metadata for deleted shop numbers."""
+    return list_deleted_slots(db)
 
 
 @router.get(

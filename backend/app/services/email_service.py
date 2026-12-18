@@ -300,14 +300,16 @@ def send_advance_threshold_alert_email(
     shop: dict[str, Any],
     bill: dict[str, Any],
     threshold_info: dict[str, Any],
+    force_manual: bool = False,
 ) -> bool:
     """
     Automatically email the shop owner when pending balance exceeds 50% of Security Advance.
-    Guarded by bill['advance_50_alert_sent'] so it sends at most once per (shop, billing_month).
+    Guarded by bill['advance_50_alert_sent'] so it sends at most once per (shop, billing_month),
+    unless force_manual=True.
     """
-    if not threshold_info.get("exceeds_50_percent_advance"):
+    if not force_manual and not threshold_info.get("exceeds_50_percent_advance"):
         return False
-    if bill.get("advance_50_alert_sent"):
+    if not force_manual and bill.get("advance_50_alert_sent"):
         return False
 
     recipient_email = (shop.get("email_id") or "").strip()

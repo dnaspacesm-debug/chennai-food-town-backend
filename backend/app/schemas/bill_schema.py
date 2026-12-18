@@ -149,12 +149,15 @@ class SendBillEmailsRequest(BaseModel):
 
     billing_month: str = Field(..., min_length=7, max_length=7)
     shop_ids: list[str] = Field(..., min_length=1)
-    template_type: Literal["gst", "invoice"] = "gst"
+    template_type: Literal["gst", "invoice", "warning"] = "gst"
 
 
 class SendBillEmailsResponse(BaseModel):
     """Summary returned after sending monthly billing statement emails."""
 
+    ok: bool = True
+    queued: bool = True
+    message: str = ""
     template_type: str = "gst"
     sent_count: int = 0
     sent_to: list[str] = Field(default_factory=list)

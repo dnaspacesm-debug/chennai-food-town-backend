@@ -16,7 +16,7 @@ from ..services.billing_service import (
 )
 from ..services.eb_service import get_all_eb_readings_for_month
 from ..services.excel_parser_service import get_upload_history
-from ..services.shop_service import list_shops
+from ..services.shop_service import list_deleted_slots, list_shops
 
 router = APIRouter(tags=["Bootstrap"])
 
@@ -67,11 +67,16 @@ def bootstrap_endpoint(
     if perms.get("overview", "none") != "none" and target_month:
         report = get_bills_report(db, mode="monthly", month=target_month)
 
+    deleted_slots: list[dict[str, Any]] = []
+    if perms.get("shops", "none") != "none":
+        deleted_slots = list_deleted_slots(db)
+
     return {
         "user": UserPublic(**current_user).model_dump(),
         "permissions": perms,
         "all_roles_permissions": current_user.get("all_roles_permissions", {}),
         "shops": shops,
+        "deleted_slots": deleted_slots,
         "bills": bills,
         "eb": eb_records,
         "upload_history": upload_history,

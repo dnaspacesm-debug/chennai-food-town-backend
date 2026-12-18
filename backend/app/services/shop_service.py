@@ -96,6 +96,9 @@ def create_shop(db: Database, payload: ShopCreate) -> dict[str, Any]:
         aliases=payload.aliases,
     )
     result = db[SHOPS_COLLECTION].insert_one(doc)
+    created_nums = [int(n) for n in (doc.get("shop_numbers") or []) if str(n).isdigit()]
+    if created_nums:
+        db["deleted_slots"].delete_many({"shop_number": {"$in": created_nums}})
     created = db[SHOPS_COLLECTION].find_one({"_id": result.inserted_id})
     assert created is not None
     return serialize_shop(created)
@@ -138,6 +141,9 @@ def update_shop(db: Database, shop_id: str, payload: ShopUpdate) -> dict[str, An
         raise ResourceNotFoundError(f"Shop '{shop_id}' not found.")
 
     updates = payload.model_dump(exclude_unset=True)
+    # Shop Number and SNo are immutable primary identifiers after creation
+    for immutable_key in ("sno", "shop_numbers_raw", "shop_numbers", "shop_number"):
+        updates.pop(immutable_key, None)
     if not updates:
         return _sync_dynamic_status_if_needed(db, existing)
 
@@ -147,11 +153,6 @@ def update_shop(db: Database, shop_id: str, payload: ShopUpdate) -> dict[str, An
         if dup is not None and dup["_id"] != oid:
             raise ConflictError(f"Shop with name '{new_name}' already exists.")
         updates["shop_name"] = new_name
-
-    if "shop_numbers_raw" in updates:
-        raw_num = updates["shop_numbers_raw"].strip()
-        updates["shop_numbers_raw"] = raw_num
-        updates["shop_numbers"] = parse_shop_numbers(raw_num)
 
     if "agreement_date" in updates:
         agreement_iso, expiry_iso, status = compute_shop_agreement_fields(
@@ -219,12 +220,65 @@ def _cascade_delete_shop_dependents(
     )
 
 
+DELETED_SLOTS_COLLECTION = "deleted_slots"
+
+
+def _save_deleted_slot_metadata(db: Database, shops: list[dict[str, Any]]) -> None:
+    """Persist each deleted shop's last known shop_size keyed by shop_number."""
+    if not shops:
+        return
+    now = utc_now()
+    for shop in shops:
+        shop_size = str(shop.get("shop_size") or "").strip()
+        nums: list[int] = []
+        for n in shop.get("shop_numbers") or []:
+            digits = "".join(ch for ch in str(n) if ch.isdigit())
+            if digits:
+                nums.append(int(digits))
+        if not nums and shop.get("sno"):
+            try:
+                nums.append(int(shop["sno"]))
+            except (TypeError, ValueError):
+                pass
+        for num in dict.fromkeys(nums):
+            db[DELETED_SLOTS_COLLECTION].update_one(
+                {"shop_number": num},
+                {
+                    "$set": {
+                        "shop_number": num,
+                        "last_shop_size": shop_size,
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+            )
+
+
+def list_deleted_slots(db: Database) -> list[dict[str, Any]]:
+    """Return all saved deleted-slot metadata records sorted by shop_number."""
+    cursor = db[DELETED_SLOTS_COLLECTION].find({}, {"_id": 0, "shop_number": 1, "last_shop_size": 1}).sort("shop_number", 1)
+    return [
+        {
+            "shop_number": int(doc["shop_number"]),
+            "last_shop_size": str(doc.get("last_shop_size") or ""),
+        }
+        for doc in cursor
+        if doc.get("shop_number") is not None
+    ]
+
+
 def delete_shop(db: Database, shop_id: str) -> dict[str, Any]:
     """Delete a shop document by string or ObjectId _id and cascade-delete dependent records."""
     cleaned_id = shop_id.strip()
     id_candidates = _build_id_candidates([cleaned_id])
     if not id_candidates:
         raise ValidationError("A valid shop_id must be provided.")
+
+    existing_doc = db[SHOPS_COLLECTION].find_one({"_id": {"$in": id_candidates}})
+    if existing_doc is None:
+        raise ResourceNotFoundError(f"Shop '{shop_id}' not found.")
+
+    _save_deleted_slot_metadata(db, [existing_doc])
 
     result = db[SHOPS_COLLECTION].delete_one({"_id": {"$in": id_candidates}})
     if result.deleted_count == 0:
@@ -253,6 +307,12 @@ def delete_shops_bulk(db: Database, shop_ids: list[str]) -> dict[str, Any]:
         raise ValidationError("At least one valid shop_id must be provided.")
 
     id_candidates = _build_id_candidates(unique_ids)
+    existing_docs = list(db[SHOPS_COLLECTION].find({"_id": {"$in": id_candidates}}))
+    if not existing_docs:
+        raise ResourceNotFoundError("No matching shops found to delete.")
+
+    _save_deleted_slot_metadata(db, existing_docs)
+
     shop_res = db[SHOPS_COLLECTION].delete_many({"_id": {"$in": id_candidates}})
     if shop_res.deleted_count == 0:
         raise ResourceNotFoundError("No matching shops found to delete.")

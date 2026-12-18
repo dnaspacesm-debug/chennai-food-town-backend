@@ -1,4 +1,8 @@
+import logging
+import threading
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pymongo.database import Database
@@ -17,8 +21,12 @@ from ..schemas.bill_schema import (
     SendBillEmailsResponse,
 )
 from ..services.audit_service import log_audit
-from ..services.email_service import send_monthly_bill_emails
+from ..services.email_service import (
+    send_advance_threshold_alert_email,
+    send_monthly_bill_emails,
+)
 from ..services.billing_service import (
+    evaluate_advance_threshold,
     generate_bills,
     get_bill_by_id,
     get_bill_history,
@@ -54,6 +62,7 @@ def generate_bills_endpoint(
         sales_by_shop=payload.sales_by_shop,
         background_tasks=background_tasks,
         actor_role=current_user["role"],
+        skip_existing=(payload.sales_by_shop is None and payload.shop_id is None),
     )
     log_audit(
         "billing",
@@ -129,30 +138,100 @@ def get_bills_report_endpoint(
 @router.post(
     "/send-emails",
     response_model=SendBillEmailsResponse,
-    status_code=status.HTTP_200_OK,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 def send_bill_emails_endpoint(
     payload: SendBillEmailsRequest,
     current_user: dict[str, Any] = Depends(require_permission("billing", "write")),
     db: Database = Depends(get_database),
 ) -> SendBillEmailsResponse:
-    """Send HTML monthly billing statements to selected shops from cft.manage@gmail.com."""
-    res = send_monthly_bill_emails(
-        db,
-        billing_month=payload.billing_month,
-        shop_ids=payload.shop_ids,
-        template_type=payload.template_type,
+    """Queue PDF generation and SMTP email delivery in a background thread."""
+    actor_snapshot = dict(current_user)
+    billing_month = payload.billing_month
+    shop_ids = list(payload.shop_ids)
+    template_type = payload.template_type
+    tpl_label = (
+        "Invoice"
+        if template_type == "invoice"
+        else ("Warning" if template_type == "warning" else "GST")
     )
-    act = "SEND_INVOICE" if payload.template_type == "invoice" else "SEND_STATEMENT"
-    log_audit(
-        "billing",
-        act,
-        f"Sent {res.get('sent_count', 0)} {payload.template_type} email(s) for {payload.billing_month}",
-        current_user,
-        target=payload.billing_month,
-        db=db,
+
+    def _bg_send_mail() -> None:
+        try:
+            if template_type == "warning":
+                sent_count = 0
+                failed_shops: list[str] = []
+                skipped_shops: list[str] = []
+                for sid in shop_ids:
+                    shop = db["shops"].find_one({"id": sid})
+                    bill = db["monthly_bills"].find_one(
+                        {"shop_id": sid, "billing_month": billing_month}
+                    )
+                    if not shop or not bill:
+                        skipped_shops.append(sid)
+                        continue
+                    threshold_info = evaluate_advance_threshold(shop, bill)
+                    ok = send_advance_threshold_alert_email(
+                        db, shop, bill, threshold_info, force_manual=True
+                    )
+                    if ok:
+                        sent_count += 1
+                    else:
+                        failed_shops.append(shop.get("shop_name", sid))
+                res = {
+                    "sent_count": sent_count,
+                    "skipped_shops": skipped_shops,
+                    "failed_shops": failed_shops,
+                }
+            else:
+                res = send_monthly_bill_emails(
+                    db,
+                    billing_month=billing_month,
+                    shop_ids=shop_ids,
+                    template_type=template_type,
+                )
+            sent_count = res.get("sent_count", 0)
+            failed_shops = res.get("failed_shops", [])
+            skipped_shops = res.get("skipped_shops", [])
+            logger.info(
+                "[SendMail] %s (%s): sent=%s skipped=%s failed=%s",
+                tpl_label,
+                billing_month,
+                sent_count,
+                len(skipped_shops),
+                len(failed_shops),
+            )
+            if failed_shops:
+                logger.warning("[SendMail] Failed shops: %s", failed_shops)
+            act = (
+                "SEND_INVOICE"
+                if template_type == "invoice"
+                else ("SEND_WARNING_MAIL" if template_type == "warning" else "SEND_STATEMENT")
+            )
+            log_audit(
+                "billing",
+                act,
+                f"Sent {sent_count} {template_type} email(s) for {billing_month}",
+                actor_snapshot,
+                target=billing_month,
+                db=db,
+            )
+        except Exception as exc:
+            logger.exception(
+                "[SendMail] Background delivery failed for %s (%s): %s",
+                tpl_label,
+                billing_month,
+                exc,
+            )
+
+    threading.Thread(target=_bg_send_mail, daemon=True).start()
+    return SendBillEmailsResponse(
+        ok=True,
+        queued=True,
+        message=f"{tpl_label} mail queued",
+        template_type=template_type,
+        sent_count=len(shop_ids),
     )
-    return SendBillEmailsResponse(**res)
 
 
 @router.get(
